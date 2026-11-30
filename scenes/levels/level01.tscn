@@ -209,16 +209,20 @@ mesh = SubResource("BoxMesh_xp2r0")
 [node name="Door" parent="NavigationRegion3D" unique_id=30396763 instance=ExtResource("3_g0jr5")]
 transform = Transform3D(0.9999899, -0.0044854814, 0, 0.0044854814, 0.9999899, 0, 0, 0, 1, 7.1547174, 0.03209267, 0)
 door_material = 3
+hideout_group_id = &"1"
 
 [node name="Door2" parent="NavigationRegion3D" unique_id=2084061617 instance=ExtResource("3_g0jr5")]
 transform = Transform3D(0.9999899, -0.0044854814, 0, 0.0044854814, 0.9999899, 0, 0, 0, 1, 6.690947, 0.030012416, 14.737785)
 outline_color = 0
-door_state = 2
+is_hideout = true
+hideout_group_id = &"1"
 map_marker_color = 4
 
 [node name="Door3" parent="NavigationRegion3D" unique_id=2012501122 instance=ExtResource("3_g0jr5")]
 transform = Transform3D(0.9999899, -0.0044854814, 0, 0.0044854814, 0.9999899, 0, 0, 0, 1, 9.546043, 10, 13.392991)
 outline_color = 0
+is_hideout = true
+hideout_group_id = &"1"
 map_marker_color = 4
 
 [node name="Room" type="StaticBody3D" parent="NavigationRegion3D" unique_id=1837052751]

@@ -26,11 +26,20 @@ enum DoorMaterial {
 @export_range(0.0, 1.0, 0.1) var interaction_range: float = 0.3
 # Door speed
 @export var open_speed := 0.5
+
+@export_group("Hideout")
+@export var is_hideout: bool = false
+# Empty means an independent single-door hideout.
+@export var hideout_group_id: StringName = &""
 @export_group("Map Settings")
 @export var map_marker_color: GameColors.Preset = GameColors.Preset.YELLOW
 
 var last_material = -1
 var last_state = -1
+
+var _hidden_actor: CharacterBody3D = null
+var _hideout_busy: bool = false
+var _hideout_entry_position: Vector3 = Vector3.ZERO
 
 # Reference the StaticBody3D using its scene path
 @onready var collision := $door/CollisionShape3D
@@ -70,6 +79,9 @@ func get_cursor():
 		return CursorManager.CursorState.LOCKED
 	return CursorManager.CursorState.INTERACT
 
+func get_outline_color() -> Color:
+	return GameColors.get_color(outline_color)
+	
 func set_outline(enable: bool) -> void:
 	var color := GameColors.get_color(outline_color)
 	if not highlightable:
@@ -106,6 +118,8 @@ func get_interaction_position_for_actor(actor: Node3D) -> Vector3:
 func _ready():
 	map_marker_fill.color = GameColors.get_color(map_marker_color)
 	refresh_visual()
+	if not Engine.is_editor_hint() and is_hideout:
+		add_to_group("hideout_doors")
 
 	# حالت اولیه در
 	if door_state == DoorState.OPEN:
@@ -115,6 +129,17 @@ func _ready():
 
 
 func interact():
+	if is_hideout:
+		if _hideout_busy or is_instance_valid(_hidden_actor):
+			return
+		if door_state == DoorState.LOCKED:
+			DialogueSystem.show_dialogue(Icon_default, "door_locked", 1)
+			return
+		var actor := get_tree().get_first_node_in_group("player") as CharacterBody3D
+		if is_instance_valid(actor) and actor.has_method("enter_hideout"):
+			_enter_hideout(actor)
+		return
+
 	if door_state == DoorState.LOCKED:
 		DialogueSystem.show_dialogue(
 			Icon_default,
@@ -128,6 +153,129 @@ func interact():
 		close_door()
 	elif door_state == DoorState.CLOSED:
 		open_door()
+
+
+func _enter_hideout(actor: CharacterBody3D) -> void:
+	_hideout_busy = true
+	actor.set("hideout_transitioning", true)
+	_hideout_entry_position = actor.global_position
+	if door_state == DoorState.CLOSED:
+		open_door()
+		await get_tree().create_timer(maxf(open_speed, 0.0) + 0.05).timeout
+	if not is_instance_valid(actor) or not is_inside_tree():
+		_hideout_busy = false
+		return
+	_hidden_actor = actor
+	actor.enter_hideout(self)
+	close_door()
+
+	actor.show_hideout_overlay(
+		get_connected_hideout_doors()
+	)
+
+	set_hideout_highlight(true)
+
+	actor.set("hideout_transitioning", false)
+	_hideout_busy = false
+
+
+func is_connected_hideout(other: Node3D) -> bool:
+	if not is_hideout or not is_instance_valid(other):
+		return false
+	if not other.get("is_hideout"):
+		return false
+	if other == self:
+		return true
+	return hideout_group_id != &"" and other.get("hideout_group_id") == hideout_group_id
+
+func get_connected_hideout_doors() -> Array[Node3D]:
+	var connected_doors: Array[Node3D] = [self]
+
+	if hideout_group_id == &"":
+		return connected_doors
+
+	for node in get_tree().get_nodes_in_group("hideout_doors"):
+		if node is Node3D and node != self:
+			if is_connected_hideout(node):
+				connected_doors.append(node)
+
+	return connected_doors
+
+func get_portal_exit_position() -> Vector3:
+	# Optional marker: place on walkable ground, safely outside the door.
+	var marker := get_node_or_null("PortalExitPoint") as Marker3D
+	if marker != null:
+		return marker.global_position
+	return interaction_front.global_position
+
+
+func choose_hideout_exit(actor: CharacterBody3D, destination: Vector3) -> Node3D:
+	# Compare navigable route length, not just straight-line distance.
+	var candidates: Array[Node3D] = [self]
+	if hideout_group_id != &"":
+		for node in get_tree().get_nodes_in_group("hideout_doors"):
+			if node is Node3D and node != self and is_connected_hideout(node):
+				candidates.append(node)
+
+	var nav_agent := actor.get_node_or_null("NavigationAgent3D") as NavigationAgent3D
+	if nav_agent == null:
+		return self
+	var map_rid := nav_agent.get_navigation_map()
+	if not map_rid.is_valid() or NavigationServer3D.map_get_iteration_id(map_rid) == 0:
+		return self
+
+	var best: Node3D = self
+	var best_distance := INF
+	var nav_destination := NavigationServer3D.map_get_closest_point(map_rid, destination)
+	if nav_destination.distance_to(destination) > 1.5:
+		return self
+	for candidate in candidates:
+		if candidate.door_state == DoorState.LOCKED:
+			continue
+		var start: Vector3 = _hideout_entry_position if candidate == self else candidate.get_portal_exit_position()
+		var path := NavigationServer3D.map_get_path(
+			map_rid, start, nav_destination, true, nav_agent.navigation_layers
+		)
+		if path.size() < 2 or path[path.size() - 1].distance_to(nav_destination) > 0.75:
+			continue
+		var total := 0.0
+		for i in range(1, path.size()):
+			total += path[i - 1].distance_to(path[i])
+		if total < best_distance:
+			best_distance = total
+			best = candidate
+	return best
+
+
+func exit_hideout(actor: CharacterBody3D, requested_door: Node3D = null) -> bool:
+	if _hideout_busy or actor != _hidden_actor:
+		return false
+	var exit_door: Node3D = requested_door if is_connected_hideout(requested_door) else self
+	if exit_door.door_state == DoorState.LOCKED or exit_door._hideout_busy:
+		return false
+	_hideout_busy = true
+	exit_door._hideout_busy = true
+	actor.set("hideout_transitioning", true)
+	if exit_door.door_state == DoorState.CLOSED:
+		exit_door.open_door()
+		await get_tree().create_timer(maxf(exit_door.open_speed, 0.0) + 0.05).timeout
+	if not is_instance_valid(actor) or not is_instance_valid(exit_door) or not is_inside_tree():
+		_hideout_busy = false
+		if is_instance_valid(exit_door):
+			exit_door._hideout_busy = false
+		return false
+	actor.global_position = _hideout_entry_position if exit_door == self else exit_door.get_portal_exit_position()
+	
+	set_hideout_highlight(false)
+	actor.hide_hideout_overlay()
+	actor.leave_hideout()
+
+	_hidden_actor = null
+	actor.set("hideout_transitioning", false)
+	exit_door.close_door()
+	exit_door._hideout_busy = false
+	_hideout_busy = false
+	return true
 
 
 func needs_navigation_open() -> bool:
@@ -249,3 +397,18 @@ func refresh_visual():
 	apply_material()
 	apply_door_state()
 	_update_navigation_link()
+
+
+func set_hideout_highlight(enable: bool) -> void:
+	for linked_door in get_connected_hideout_doors():
+		if not is_instance_valid(linked_door):
+			continue
+
+		var color := GameColors.get_color(linked_door.outline_color)
+
+		OutlineSystem.set_passive(
+			linked_door,
+			&"hideout",
+			enable,
+			color
+		)

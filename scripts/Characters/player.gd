@@ -1,5 +1,6 @@
 extends CharacterBody3D
 
+const HideoutOverlayScene = preload("res://scripts/UI/HideoutOverlay.gd")
 # ==============================
 # Character Visual
 # ==============================
@@ -55,6 +56,12 @@ var last_click_time := 0.0
 var double_click_threshold := 0.25
 var final_target := Vector3.ZERO
 var _navigation_door_waiting: Node3D = null
+
+var active_hideout: Node3D = null
+var hideout_transitioning: bool = false
+var _hideout_exit_run_requested: bool = false
+var _hideout_original_collision_layer: int = 0
+var _hideout_original_collision_mask: int = 0
 var detour_points: Array[Vector3] = []
 var detour_index := 0
 var is_using_detour := false
@@ -66,6 +73,9 @@ var short_escape_index := 0
 var short_escape_velocity := Vector3.ZERO
 var short_escape_stuck_time := 0.0
 var short_escape_attempts := 0
+
+var hideout_overlay: HideoutOverlay
+
 enum MovementState {
 	IDLE,
 	WALK,
@@ -219,8 +229,30 @@ func _ready():
 	add_child(weapon_preview)
 	pistol_total_ammo = pistol_initial_ammo
 	pistol_ammo_changed.emit(pistol_total_ammo)
+	
+	#hideout overlay lines
+	var overlay_layer := CanvasLayer.new()
+	overlay_layer.name = "HideoutOverlayLayer"
+	overlay_layer.layer = 20
+	get_tree().current_scene.add_child.call_deferred(overlay_layer)
+
+	hideout_overlay = HideoutOverlay.new()
+	hideout_overlay.name = "HideoutOverlay"
+	hideout_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+
+	overlay_layer.add_child(hideout_overlay)
+
+	hideout_overlay.set_anchors_and_offsets_preset(
+		Control.PRESET_FULL_RECT
+	)
+
+	hideout_overlay.visible = false
 
 func _physics_process(delta):
+	if is_instance_valid(active_hideout) or hideout_transitioning:
+		agent.velocity = Vector3.ZERO
+		velocity = Vector3.ZERO
+		return
 	if is_ragdoll_active:
 		return
 	if is_pistol_aiming or is_sniper_aiming:
@@ -405,6 +437,8 @@ func _apply_gravity(delta: float):
 	elif velocity.y < 0.0:
 		velocity.y = 0.0
 func _on_safe_velocity_computed(new_safe_velocity: Vector3):
+	if is_instance_valid(active_hideout) or hideout_transitioning:
+		return
 	if is_ragdoll_active:
 		return
 	if is_pistol_aiming or is_sniper_aiming:
@@ -492,10 +526,13 @@ func _set_movement_target(target: Vector3, preserve_recovery: bool = false, is_n
 	if not preserve_recovery:
 		_navigation_door_waiting = null
 	var navigation_map := agent.get_navigation_map()
-	if navigation_map.is_valid():
-		target = NavigationServer3D.map_get_closest_point(navigation_map, target)
-		if not is_npc_target:
-			target = DetourPlanner.find_safe_target(self, collision_shape, agent, target)
+	if not navigation_map.is_valid():
+		return
+	if NavigationServer3D.map_get_iteration_id(navigation_map) == 0:
+		return
+	target = NavigationServer3D.map_get_closest_point(navigation_map, target)
+	if not is_npc_target:
+		target = DetourPlanner.find_safe_target(self, collision_shape, agent, target)
 	final_target = target
 	if preserve_recovery:
 		if not is_using_detour and not is_using_short_escape:
@@ -523,7 +560,61 @@ func _stop_movement():
 	velocity.z = 0.0
 	path_drawer.clear()
 
+func enter_hideout(hideout: Node3D) -> void:
+	InteractionSystem.cancel_pending()
+	_stop_movement()
+	active_hideout = hideout
+	_hideout_original_collision_layer = collision_layer
+	_hideout_original_collision_mask = collision_mask
+	collision_layer = 0
+	collision_mask = 0
+	collision_shape.set_deferred("disabled", true)
+	agent.avoidance_enabled = false
+	$Visual.visible = false
+	# Pause skeletal animation while the player is hidden.
+	if is_instance_valid(animation_controller.animation_player):
+		animation_controller.animation_player.pause()
+	path_drawer.clear()
+
+
+func leave_hideout() -> void:
+	# Resume from a stable locomotion pose, not the paused action frame.
+	if not is_ragdoll_active:
+		if is_sniper_aiming:
+			animation_controller.play_action(
+				CharacterAnimationController.Action.CROUCH_RIFLE, 0.0
+			)
+		elif is_pistol_aiming:
+			_play_pistol_aim_animation()
+		else:
+			var idle_action := (
+				CharacterAnimationController.Action.CROUCH_IDLE
+				if is_crouched()
+				else CharacterAnimationController.Action.IDLE
+			)
+			animation_controller.play_action(idle_action, 0.0)
+	$Visual.visible = true
+	collision_layer = _hideout_original_collision_layer
+	collision_mask = _hideout_original_collision_mask
+	collision_shape.set_deferred("disabled", false)
+	agent.avoidance_enabled = true
+	active_hideout = null
+	_stop_movement()
+
+
 func _unhandled_input(event):
+	if hideout_transitioning:
+		# The second click of a double-click can arrive while the door animates.
+		if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+			if event.pressed and event.double_click:
+				_hideout_exit_run_requested = true
+				get_viewport().set_input_as_handled()
+		return
+	if is_instance_valid(active_hideout):
+		if event.is_action_pressed("move_interact"):
+			_handle_left_click()
+			get_viewport().set_input_as_handled()
+		return
 	if is_ragdoll_active:
 		return
 	if is_punching:
@@ -586,15 +677,54 @@ func _unhandled_input(event):
 		return
 
 func _handle_left_click():
+	var leaving_hideout := is_instance_valid(active_hideout)
+	var result: Dictionary = {}
+	var hideout_initial_double := false
+	if leaving_hideout:
+		# Capture click timing BEFORE awaiting the door animation.
+		var exit_click_time := Time.get_ticks_msec() / 1000.0
+		hideout_initial_double = exit_click_time - last_click_time < double_click_threshold
+		last_click_time = exit_click_time
+		_hideout_exit_run_requested = false
+		var camera := get_viewport().get_camera_3d()
+		if camera == null:
+			return
+		result = InteractionSystem.raycast(
+			camera, get_viewport().get_mouse_position(), 1000, [get_rid()]
+		)
+		if result.is_empty():
+			return
+		var clicked_object := _find_gameplay_object(result.collider)
+		var old_hideout := active_hideout
+		var requested_door: Node3D = null
+		if clicked_object is Node3D and old_hideout.is_connected_hideout(clicked_object):
+			requested_door = clicked_object
+		else:
+			requested_door = old_hideout.choose_hideout_exit(self, result.position)
+		var exit_succeeded: bool = await old_hideout.exit_hideout(self, requested_door)
+		if not exit_succeeded:
+			_hideout_exit_run_requested = false
+			return
+		if clicked_object == requested_door:
+			_hideout_exit_run_requested = false
+			return
+		# Aiming and movement are mutually exclusive. Exit, but don't queue a move.
+		if is_pistol_aiming or is_sniper_aiming:
+			_hideout_exit_run_requested = false
+			return
 	var now := Time.get_ticks_msec() / 1000.0
 	var is_double_click := now - last_click_time < double_click_threshold
+	if leaving_hideout:
+		is_double_click = hideout_initial_double or _hideout_exit_run_requested
+		_hideout_exit_run_requested = false
 	last_click_time = now
-	var result := InteractionSystem.raycast(
-		get_viewport().get_camera_3d(),
-		get_viewport().get_mouse_position(),
-		1000,
-		[get_rid()]
-	)
+	if not leaving_hideout:
+		result = InteractionSystem.raycast(
+			get_viewport().get_camera_3d(),
+			get_viewport().get_mouse_position(),
+			1000,
+			[get_rid()]
+		)
 	if result.is_empty():
 		return
 	InteractionSystem.cancel_pending()
@@ -1180,3 +1310,20 @@ func _can_fire_sniper() -> bool:
 		return false
 
 	return true
+#=============================
+# Hideout Lines functions
+#=============================
+func show_hideout_overlay(doors: Array[Node3D]) -> void:
+	if hideout_overlay == null:
+		return
+
+	var camera := get_viewport().get_camera_3d()
+	hideout_overlay.visible = true
+	hideout_overlay.set_data(doors, camera)
+
+func hide_hideout_overlay() -> void:
+	if hideout_overlay == null:
+		return
+
+	hideout_overlay.visible = false
+	hideout_overlay.clear_data()
